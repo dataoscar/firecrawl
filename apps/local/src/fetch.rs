@@ -153,6 +153,9 @@ impl Resolve for GuardedResolver {
 pub struct Fetcher {
   client: Client,
   policy: NetworkPolicy,
+  /// Set when an upstream proxy is in use: every request goes through the
+  /// guard at this address, which hands it on.
+  guarded: bool,
 }
 
 #[derive(Default, Clone)]
@@ -162,7 +165,11 @@ pub struct FetchOptions {
 }
 
 impl Fetcher {
-  pub fn new(policy: NetworkPolicy, user_agent: Option<&str>) -> Result<Self, String> {
+  pub fn new(
+    policy: NetworkPolicy,
+    user_agent: Option<&str>,
+    guard: Option<SocketAddr>,
+  ) -> Result<Self, String> {
     let mut default_headers = HeaderMap::new();
     default_headers.insert(
       ACCEPT,
@@ -182,7 +189,14 @@ impl Fetcher {
       }
     });
 
-    let client = Client::builder()
+    let mut builder = Client::builder();
+    if let Some(addr) = guard {
+      // `socks5h` leaves name lookups to the proxy at the other end.
+      let proxy = reqwest::Proxy::all(format!("socks5h://{addr}"))
+        .map_err(|e| format!("could not set up the proxy: {e}"))?;
+      builder = builder.proxy(proxy);
+    }
+    let client = builder
       .user_agent(user_agent.unwrap_or(USER_AGENT))
       .default_headers(default_headers)
       .redirect(redirect_policy)
@@ -194,7 +208,11 @@ impl Fetcher {
       .build()
       .map_err(|e| format!("could not build HTTP client: {e}"))?;
 
-    Ok(Self { client, policy })
+    Ok(Self {
+      client,
+      policy,
+      guarded: guard.is_some(),
+    })
   }
 
   pub fn policy(&self) -> NetworkPolicy {
@@ -228,7 +246,21 @@ impl Fetcher {
       }
     }
 
-    let resp = req.send().await.map_err(classify)?;
+    let resp = match req.send().await.map_err(classify) {
+      Ok(resp) => resp,
+      // The guard answers a refusal as a failed proxy connection; say why.
+      Err(FetchError::Network(m)) if self.guarded => {
+        return Err(
+          match crate::netguard::refusal_reason(url, self.policy, true).await {
+            Some(reason) => FetchError::Blocked(reason),
+            None => FetchError::Network(format!(
+              "could not connect through the proxy (it may be down, or may have refused the target): {m}"
+            )),
+          },
+        );
+      }
+      Err(e) => return Err(e),
+    };
     let status = resp.status().as_u16();
     let final_url = resp.url().clone();
     let headers = resp.headers().clone();
@@ -323,5 +355,74 @@ mod tests {
   #[test]
   fn utf8_default() {
     assert_eq!(decode_body("héllo".as_bytes(), None), "héllo");
+  }
+
+  #[tokio::test]
+  async fn a_fetch_goes_through_the_upstream_proxy() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // The origin: answers any request with a small page.
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin.local_addr().unwrap().port();
+    tokio::spawn(async move {
+      while let Ok((mut s, _)) = origin.accept().await {
+        tokio::spawn(async move {
+          let mut buf = [0u8; 1024];
+          let _ = s.read(&mut buf).await;
+          let _ = s
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi")
+            .await;
+        });
+      }
+    });
+    // The proxy: records what it was asked to connect to, then tunnels.
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = asked.clone();
+    tokio::spawn(async move {
+      while let Ok((mut c, _)) = proxy.accept().await {
+        let log = log.clone();
+        tokio::spawn(async move {
+          let mut head = Vec::new();
+          let mut b = [0u8; 1];
+          while !head.ends_with(b"\r\n\r\n") {
+            if c.read(&mut b).await.unwrap_or(0) == 0 {
+              return;
+            }
+            head.push(b[0]);
+          }
+          let head = String::from_utf8_lossy(&head).into_owned();
+          let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
+          log.lock().unwrap().push(target.clone());
+          if let Ok(mut up) = tokio::net::TcpStream::connect(target).await {
+            let _ = c.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+          }
+        });
+      }
+    });
+
+    let upstream = Arc::new(
+      crate::netguard::UpstreamProxy::parse(&format!("http://127.0.0.1:{proxy_port}")).unwrap(),
+    );
+    let guard =
+      crate::netguard::GuardProxy::start_now(NetworkPolicy::AllowPrivate, Some(upstream)).unwrap();
+    let fetcher = Fetcher::new(NetworkPolicy::AllowPrivate, None, Some(guard.addr())).unwrap();
+    let url = Url::parse(&format!("http://127.0.0.1:{origin_port}/")).unwrap();
+    let got = fetcher.fetch(&url, &FetchOptions::default()).await.unwrap();
+    assert_eq!(&got.body[..], b"hi");
+    assert_eq!(
+      asked.lock().unwrap().as_slice(),
+      [format!("127.0.0.1:{origin_port}")]
+    );
+
+    // A target the policy forbids is refused, with the reason.
+    let strict = Fetcher::new(NetworkPolicy::PublicOnly, None, Some(guard.addr())).unwrap();
+    let Err(err) = strict.fetch(&url, &FetchOptions::default()).await else {
+      panic!("a private target should be refused");
+    };
+    assert!(matches!(err, FetchError::Blocked(_)), "{err}");
   }
 }

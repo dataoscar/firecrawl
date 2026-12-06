@@ -34,6 +34,10 @@ struct Cli {
     default_value = "auto"
   )]
   browser: String,
+  /// Send all page traffic, Chrome's included, through this HTTP proxy
+  /// (http://[user:password@]host:port). Names are looked up by the proxy.
+  #[arg(long, global = true, env = "FIRECRAWL_LOCAL_PROXY")]
+  proxy: Option<String>,
   #[command(subcommand)]
   command: Command,
 }
@@ -262,7 +266,11 @@ fn main() -> ExitCode {
 
 /// Engine for a person or agent on their own machine: private targets are
 /// reachable unless they ask otherwise.
-fn local_engine(public_only: bool, browser: BrowserMode) -> Option<Arc<Engine>> {
+fn local_engine(
+  public_only: bool,
+  browser: BrowserMode,
+  proxy: Option<String>,
+) -> Option<Arc<Engine>> {
   let policy = if public_only {
     NetworkPolicy::PublicOnly
   } else {
@@ -272,6 +280,7 @@ fn local_engine(public_only: bool, browser: BrowserMode) -> Option<Arc<Engine>> 
     policy,
     user_agent: std::env::var("FIRECRAWL_LOCAL_USER_AGENT").ok(),
     browser,
+    proxy,
   }) {
     Ok(e) => Some(Arc::new(e)),
     Err(e) => {
@@ -312,6 +321,7 @@ async fn run(cli: Cli) -> ExitCode {
         policy,
         user_agent,
         browser,
+        proxy: cli.proxy.clone(),
       }) {
         Ok(e) => Arc::new(e),
         Err(e) => {
@@ -389,7 +399,7 @@ async fn run(cli: Cli) -> ExitCode {
       ignore_robots,
       public_only,
     } => {
-      let Some(engine) = local_engine(public_only, browser) else {
+      let Some(engine) = local_engine(public_only, browser, cli.proxy.clone()) else {
         return ExitCode::FAILURE;
       };
       let opts = CrawlOptions {
@@ -454,7 +464,7 @@ async fn run(cli: Cli) -> ExitCode {
       }
     }
     Command::Map { url, search, limit } => {
-      let Some(engine) = local_engine(false, browser) else {
+      let Some(engine) = local_engine(false, browser, cli.proxy.clone()) else {
         return ExitCode::FAILURE;
       };
       let opts = MapOptions {
@@ -560,7 +570,7 @@ async fn run(cli: Cli) -> ExitCode {
       }
     }
     Command::Mcp { public_only } => {
-      let Some(engine) = local_engine(public_only, browser) else {
+      let Some(engine) = local_engine(public_only, browser, cli.proxy.clone()) else {
         return ExitCode::FAILURE;
       };
       tokio::spawn(engine.clone().trim_memory_when_idle());
@@ -661,6 +671,7 @@ async fn run(cli: Cli) -> ExitCode {
         policy,
         user_agent,
         browser,
+        proxy: cli.proxy.clone(),
       }) {
         Ok(e) => Arc::new(e),
         Err(e) => {

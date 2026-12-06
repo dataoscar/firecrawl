@@ -143,10 +143,14 @@ pub struct EngineConfig {
   pub policy: NetworkPolicy,
   pub user_agent: Option<String>,
   pub browser: BrowserMode,
+  /// An `http://` proxy that all page traffic, the browser's included, leaves through.
+  pub proxy: Option<String>,
 }
 
 pub struct Engine {
   fetcher: Fetcher,
+  /// Carries the fetcher's traffic to the upstream proxy; kept alive here.
+  _guard: Option<crate::netguard::GuardProxy>,
   browser: Option<Arc<BrowserPool>>,
   browser_mode: BrowserMode,
   in_flight: std::sync::atomic::AtomicUsize,
@@ -257,12 +261,28 @@ impl Engine {
       .user_agent
       .clone()
       .unwrap_or_else(|| crate::fetch::USER_AGENT.to_string());
+    let upstream = match cfg.proxy.as_deref().filter(|p| !p.trim().is_empty()) {
+      Some(raw) => Some(Arc::new(crate::netguard::UpstreamProxy::parse(raw)?)),
+      None => None,
+    };
+    let guard = match &upstream {
+      Some(up) => Some(
+        crate::netguard::GuardProxy::start_now(cfg.policy, Some(up.clone()))
+          .map_err(|e| format!("could not start the proxy guard: {e}"))?,
+      ),
+      None => None,
+    };
     let browser = match cfg.browser {
       BrowserMode::Never => None,
-      _ => BrowserPool::new(cfg.policy, &user_agent, 6),
+      _ => BrowserPool::new(cfg.policy, upstream, &user_agent, 6),
     };
     Ok(Self {
-      fetcher: Fetcher::new(cfg.policy, cfg.user_agent.as_deref())?,
+      fetcher: Fetcher::new(
+        cfg.policy,
+        cfg.user_agent.as_deref(),
+        guard.as_ref().map(|g| g.addr()),
+      )?,
+      _guard: guard,
       browser,
       browser_mode: cfg.browser,
       in_flight: std::sync::atomic::AtomicUsize::new(0),

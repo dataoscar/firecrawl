@@ -197,6 +197,16 @@ An AI agent that reads a page with hidden instructions could be steered into ope
 
 The same rules cover the browser. Chrome runs headless and sandboxed with a throwaway profile, behind a loopback proxy inside Firecrawl Local that checks every connection it opens, including redirects, subresources, script requests and WebSockets.
 
+### Using a proxy
+
+Pass `--proxy http://[user:password@]host:port`, or set `FIRECRAWL_LOCAL_PROXY`, to send all page traffic through an HTTP proxy. It works with every command and covers plain fetches, `robots.txt` and sitemaps, and everything Chrome loads. Calls to Firecrawl cloud (search, data, login) do not use it.
+
+```bash
+firecrawl-local --proxy http://user:secret@proxy.example:3128 scrape https://example.com
+```
+
+The proxy resolves hostnames, so no DNS lookups for the pages you visit leave your machine. The network rules above still apply to IP addresses and to names like `localhost`, but what a public hostname resolves to is the proxy's to decide. With a proxy set, `localhost` and private addresses are sent to the proxy as well, so reaching them needs a proxy that can.
+
 Firecrawl Local identifies itself in its User-Agent and reads `robots.txt` when crawling, where site owners can address it as `FirecrawlLocal`.
 
 ### Running in Docker

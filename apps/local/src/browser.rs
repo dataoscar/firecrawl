@@ -218,6 +218,7 @@ struct Launched {
 pub struct BrowserPool {
   chrome: PathBuf,
   policy: NetworkPolicy,
+  upstream: Option<Arc<crate::netguard::UpstreamProxy>>,
   user_agent: String,
   launched: Mutex<Option<Launched>>,
   pages: Semaphore,
@@ -266,11 +267,17 @@ pub fn find_chrome() -> Option<PathBuf> {
 }
 
 impl BrowserPool {
-  pub fn new(policy: NetworkPolicy, user_agent: &str, max_pages: usize) -> Option<Arc<Self>> {
+  pub fn new(
+    policy: NetworkPolicy,
+    upstream: Option<Arc<crate::netguard::UpstreamProxy>>,
+    user_agent: &str,
+    max_pages: usize,
+  ) -> Option<Arc<Self>> {
     let chrome = find_chrome()?;
     Some(Arc::new(Self {
       chrome,
       policy,
+      upstream,
       user_agent: user_agent.to_string(),
       launched: Mutex::new(None),
       pages: Semaphore::new(max_pages.max(1)),
@@ -292,7 +299,7 @@ impl BrowserPool {
     // Chrome does its own networking, so it is sent through a loopback proxy
     // that applies the network policy to every connection it opens: the
     // page, its redirects, subresources, scripts' requests and WebSockets.
-    let proxy = crate::netguard::GuardProxy::start(self.policy)
+    let proxy = crate::netguard::GuardProxy::start(self.policy, self.upstream.clone())
       .await
       .map_err(|e| format!("could not start the browser's network guard: {e}"))?;
     let config = BrowserConfig::builder()
@@ -393,10 +400,13 @@ impl BrowserPool {
   ) -> Result<Rendered, String> {
     if let Err(e) = page.goto(url.as_str()).await {
       // The guard may have refused this address or one it redirected to.
-      let mut reason = crate::netguard::refusal_reason(url, self.policy).await;
+      let mut reason =
+        crate::netguard::refusal_reason(url, self.policy, self.upstream.is_some()).await;
       if reason.is_none() {
         if let Some(redirected) = watch.last_document().and_then(|u| Url::parse(&u).ok()) {
-          reason = crate::netguard::refusal_reason(&redirected, self.policy).await;
+          reason =
+            crate::netguard::refusal_reason(&redirected, self.policy, self.upstream.is_some())
+              .await;
         }
       }
       return Err(reason.unwrap_or_else(|| format!("navigation failed: {e}")));
